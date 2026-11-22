@@ -152,14 +152,17 @@ class SkirtTestSuite:
     ## This function returns the location of the HDF5 file, and of the suite within that file, to which the test case
     # with the specified ski file path writes its output, as a string holding an absolute path in the form
     # <tt>\<dir\>/\<hdf\>:\<suite\></tt>, or None if the output path of the test case does not name an HDF5 file.
-    # As in SKIRT, the output path names an HDF5 file if it is not an existing directory and it includes the \c .hdf5
-    # filename extension followed by a colon, or ends with that extension.
+    # As in SKIRT, the output path names an HDF5 file if it includes the \c .hdf5 filename extension followed by a
+    # colon, or if it ends with that extension and is not an existing directory. The path of the suite is copied
+    # unchanged, so that its forward slashes are not converted to backslashes on Windows.
     def _outputLocation(self, skipath):
         outpath = self._commandLineOptions(skipath)[1]
-        location = str(skipath.parent / outpath)
-        if (skipath.parent / outpath).is_dir() or (".hdf5:" not in location and not location.endswith(".hdf5")):
-            return None
-        return location
+        filepath, colon, suite = outpath.partition(".hdf5:")
+        if colon:
+            return str(skipath.parent / (filepath + ".hdf5")) + ":" + suite
+        if outpath.endswith(".hdf5") and not (skipath.parent / outpath).is_dir():
+            return str(skipath.parent / outpath)
+        return None
 
     ## This function prepares the contents of all test case directories in the sub-suite for performing the tests.
     # Specifically, it creates \c in, \c out and \c ref directories next to the ski file, if they don't exist,
@@ -371,7 +374,8 @@ def reportTestCase(sim, hdf5Location=None):
 #   - a list of differing files: files present in both directories but which have a different contents.
 #
 # The function only handles files of the following types:
-#   - "*.dat": the contents of these files must be identical.
+#   - "*.dat": the contents of these files must be identical except for line endings (SKIRT ends lines with a
+#              carriage return and a line feed on Windows, and with a line feed on other platforms)
 #   - "*.fits": the contents of these files must be identical except for the information in one header line
 #               (allowing a different time stamp)
 #
@@ -381,7 +385,7 @@ def reportTestCase(sim, hdf5Location=None):
 # SKIRT would have written, such a file is instead compared according to the type of its bundle: a text column file
 # as described for the _areEqualColumnFiles() function, a spatial grid plot file as described for the
 # _areEqualGridPlotFiles() function, and a FITS file as described for the _areEqualFitsContents() function. A file of
-# another type must be identical.
+# another type must be identical, again except for the line endings of a \c .dat file.
 #
 # Any other files are ignored. Specifically, this means that the following file types are \em not compared:
 #   - the SKIRT log file ("*.log")
@@ -414,6 +418,7 @@ def findDifferences(sim, converted=None):
         if bundleType == "gridplot": return not _areEqualGridPlotFiles(outpath/name, refpath/name)
         if bundleType == "fits": return not _areEqualFitsContents(outpath/name, refpath/name)
         if bundleType is None and name.endswith(".fits"): return not _areEqualFitsFiles(outpath/name, refpath/name)
+        if name.endswith(".dat"): return not _areEqualTextFiles(outpath/name, refpath/name)
         return True
     differing = [ name for name in mismatches + errors if isDifferent(name) ]
 
@@ -526,6 +531,15 @@ def _isCopyOfColumnFile(bundlePath, filePath):
     with tempfile.TemporaryDirectory() as tmpdir:
         convertedPath = hdf.convertBundle(bundlePath, tmpdir, fileName=filePath.name)
         return _areEqualColumnFiles(convertedPath, filePath)
+
+## This helper function returns True if the specified text files have the same contents after replacing each carriage
+# return and line feed pair by a single line feed, and False otherwise. This allows comparing the output of SKIRT on
+# Windows, which ends lines with both characters, with reference output produced on another platform, and vice versa.
+def _areEqualTextFiles(filePath1, filePath2):
+    try:
+        return filePath1.read_bytes().replace(b"\r\n", b"\n") == filePath2.read_bytes().replace(b"\r\n", b"\n")
+    except OSError:
+        return False
 
 ## This helper function returns True if the specified column text files hold the same information when their numbers
 # are rounded to nine significant digits, the precision of the column text files written by SKIRT, and False

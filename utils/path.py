@@ -49,13 +49,13 @@ def projectParentPath():
 ## This function returns the absolute path to the SKIRT executable built as part of the project structure including
 # this PTS source file, or None if no executable is found. The function assumes that a SKIRT release version is built
 # under a \c ~/SKIRT9 or \c SKIRT directory in the directory returned by the projectParent() function. The \c SKIRT9
-# directory is tried first.
+# directory is tried first. The executable is named \c skirt, or \c skirt.exe on Windows.
 def skirtPath():
     project = projectParentPath()
-    path = project / "SKIRT9" / "release" / "SKIRT" / "main" / "skirt"
-    if path.is_file(): return path
-    path = project / "SKIRT" / "release" / "SKIRT" / "main" / "skirt"
-    if path.is_file(): return path
+    for directory in ("SKIRT9", "SKIRT"):
+        for name in ("skirt", "skirt.exe"):
+            path = project / directory / "release" / "SKIRT" / "main" / name
+            if path.is_file(): return path
     return None
 
 ## This function returns the absolute path to the SKIRT resources directory as part of the project structure including

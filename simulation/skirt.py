@@ -124,15 +124,11 @@ class Skirt:
         arguments += [str(ut.absPath(skiFilePath))]
 
         # i/o path options
-        if skiRelative:
-            base = ut.absPath(skiFilePath).parent
-            inpath = ut.absPath(base / inDirPath)
-            outpath = ut.absPath(base / outDirPath)
-        else:
-            inpath = ut.absPath(inDirPath)
-            outpath = ut.absPath(outDirPath)
-        arguments += ["-i", str(inpath)]
-        arguments += ["-o", str(outpath)]
+        base = ut.absPath(skiFilePath).parent if skiRelative else None
+        inpath = _absolutePath(inDirPath, base)
+        outpath = _absolutePath(outDirPath, base)
+        arguments += ["-i", inpath]
+        arguments += ["-o", outpath]
 
         # parallelization options
         numThreadsPerProcess = int(numThreadsPerProcess)
@@ -177,16 +173,30 @@ class Skirt:
 
 # -----------------------------------------------------------------
 
+## This helper function returns the absolute form of the specified path, given as the value of the \c -i or \c -o
+# command line option of SKIRT, as a string. A relative path is interpreted relative to the specified base directory,
+# or relative to the current directory if the base is None. If the path includes the \c .hdf5 filename extension
+# followed by a colon, only the portion up to and including the extension is a file system path; the path of the
+# suite that follows the colon is copied unchanged, so that its forward slashes are not converted to backslashes
+# on Windows.
+def _absolutePath(path, base):
+    text = str(path)
+    suite = ""
+    index = text.find(".hdf5:")
+    if index >= 0:
+        index += len(".hdf5")
+        text, suite = text[:index], text[index:]
+    return str(ut.absPath(base / text if base is not None else text)) + suite
+
 ## This helper function returns the directory part of the specified absolute path, given as the value of the \c -i
 # command line option of SKIRT: the path itself if it is an existing directory or if it does not name an
 # HDF5 file, and otherwise the directory that holds the HDF5 file. As in SKIRT, the path names an HDF5 file if it
 # includes the \c .hdf5 filename extension followed by a colon, or if it ends with that extension.
-def _directoryPath(path):
-    if path.is_dir(): return path
-    text = str(path)
+def _directoryPath(text):
     index = text.find(".hdf5:")
     if index >= 0: return ut.absPath(text[:index+5]).parent
-    if text.endswith(".hdf5"): return path.parent
+    path = ut.absPath(text)
+    if text.endswith(".hdf5") and not path.is_dir(): return path.parent
     return path
 
 # -----------------------------------------------------------------

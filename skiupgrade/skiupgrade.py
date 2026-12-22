@@ -364,8 +364,11 @@ def _replaceMaterialMixFamily(typeName):
 ## Handle the import files whose columns change, for the imported media and geometries in the specified ski file. The
 # function returns True if it changed the ski file, and False otherwise. It cannot convert the import files, because
 # the ski file does not specify their directory. Instead, it logs a warning for each affected medium or geometry,
-# followed by the commands that convert the import files. It inspects only the imported media and geometries that still
-# have the options removed by the upgrade, and must therefore be called before the other upgrades.
+# followed by the commands that convert the import files.
+#
+# The function inspects only the imported media and geometries in the SKIRT 9 format, and must therefore be called
+# before the other upgrades. This format is recognized by the options removed by the upgrade, or if these are omitted
+# from the ski file, by the base type of the material mix, or by the presence of a material mix family.
 #
 # In SKIRT 9, the mass or density of a dust medium or an imported geometry is multiplied by an imported metallicity,
 # and set to zero above a maximum temperature. An import file for which this happens must always be converted. SKIRT
@@ -387,7 +390,8 @@ def _upgradeImportFiles(ski, inpath):
     commands = {}  # the command for each converted file, using the filename as key
 
     for elem in ski.getElements(" | ".join("//" + name for name in _importedMediumTypes + _importedGeometryTypes)):
-        if elem.get("importMetallicity") is None and elem.get("importTemperature") is None: continue
+        if elem.get("importMetallicity") is None and elem.get("importTemperature") is None \
+                        and not elem.xpath("materialMix[@type='MaterialMix'] | materialMixFamily"): continue
         filename = elem.get("filename", "")
         useColumns = elem.get("useColumns", "").strip()
 
@@ -546,10 +550,15 @@ _customStateIndexShifts = { "FragmentDustMixDecorator": 0,
 # A custom state probe uses the same indices for all media. If the media with custom state variables require a
 # different shift, there are no indices that select the same variables as before. In that case, the function logs a
 # warning and leaves the indices property in place, so that SKIRT rejects the ski file until it has been replaced by
-# hand. An empty string, which selects all custom state variables, remains empty; the metallicity and the temperature
-# are then included in the output.
+# hand.
+#
+# An empty string, or a missing property, selects all custom state variables. The function preserves this selection,
+# which now includes the metallicity and the temperature, and logs a warning, because the additional values at the start
+# shift the other columns in the output. A SKIRT 9 probe without the indices property cannot be distinguished from a
+# SKIRT 10 probe without the variables property. The function therefore adds an empty variables property if it logs a
+# warning for such a probe, so that it does not repeat the warning when the ski file is upgraded again.
 def _upgradeCustomStateIndices(ski, inpath):
-    probes = ski.getElements("//CustomStateProbe[@indices]")
+    probes = ski.getElements("//CustomStateProbe[@indices or not(@variables)]")
     if not probes: return False
     location = "{}/{}".format(inpath.parent.name, inpath.name)
 
@@ -559,7 +568,7 @@ def _upgradeCustomStateIndices(ski, inpath):
     shift = max(shifts.values(), default=0)
 
     # if the media require a different shift, report the probes that select variables by index
-    selecting = [ elem for elem in probes if elem.get("indices").strip() ]
+    selecting = [ elem for elem in probes if elem.get("indices", "").strip() ]
     ambiguous = len(set(shifts.values())) > 1
     if ambiguous and selecting:
         logging.warning("The indices of the custom state probes in {} cannot be adjusted automatically: since "
@@ -580,6 +589,16 @@ def _upgradeCustomStateIndices(ski, inpath):
                      "state {}; the custom state probes select the same variables as before"
                      .format(location, shift, first.format(" and the ".join(shifts))))
 
+    # report the probes that include the metallicity and/or the temperature because they output all variables
+    if shift and len(selecting) < len(probes):
+        names = { 1: "temperature", 2: "metallicity and the temperature" }
+        additions = [ "the {} for the {}".format(names[number], name) for name, number in shifts.items() if number ]
+        logging.warning("The output of the custom state probes in {} that select all variables starts with {}, so that "
+                        "all other columns (or frames) shift compared to SKIRT 9; adjust any scripts that use the "
+                        "position of these columns, or select variables by name in the variables property of: {}"
+                        .format(location, " and ".join(additions),
+                                ", ".join(elem.get("probeName", "") for elem in probes if elem not in selecting)))
+
     # function to add the shift to the index or to both ends of the index range in a segment of the indices string;
     # any other segment is ignored by SKIRT and remains unchanged
     def shifted(segment):
@@ -590,6 +609,11 @@ def _upgradeCustomStateIndices(ski, inpath):
     changed = False
     for elem in probes:
         if ambiguous and elem in selecting: continue
+        if elem.get("indices") is None:
+            if shift:
+                elem.set("variables", "")
+                changed = True
+            continue
         indices = elem.get("indices")
         variables = ",".join(shifted(segment) for segment in indices.split(","))
         if variables != indices:
@@ -771,7 +795,9 @@ def _moveDefaultWavelengthGridToPool():
 # OpticalDepthTreePolicy for the dust optical depth, and a DispersionTreePolicy for the dust density dispersion. The
 # old policy ignored criteria for material types that are not present in the simulation, while the new policies report
 # an error for them. A material type is present if the ski file has a material mix (or mix family) of that type; the
-# type is derived from the name of the mix.
+# type is derived from the name of the mix. An imported medium uses either its material mix or its mix family, depending
+# on the importVariableMixParams option, so that the other one is ignored if the ski file has both. A medium for which
+# the mix or mix family is omitted uses the default one, which represents dust.
 #
 # A NestedDensityTreePolicy contributes the policies for its own criteria, as for a DensityTreePolicy, followed by
 # those for the criteria of its inner policy, each wrapped in a BoxTreePolicy for the inner box (recursively, for a
@@ -783,8 +809,13 @@ def _moveDefaultWavelengthGridToPool():
 # A SiteListTreePolicy keeps its number of extra levels; without a file name, it uses the sites of the first medium
 # offering a site list, as before.
 def _replacePolicyTreeGrid():
-    mix = "//*[@type='MaterialMix' or @type='MaterialMixFamily']/*"
-    dust = "boolean({}[contains(local-name(),'DustMix')])".format(mix)
+    hasFamily = "(@importVariableMixParams='true' or @importVariableMixParams='True' or @importVariableMixParams='1')"
+    unused = "ancestor-or-self::materialMix[parent::*[{0}]] or ancestor-or-self::materialMixFamily[parent::*[not{0}]]" \
+             .format(hasFamily)
+    mix = "//*[@type='MaterialMix' or @type='MaterialMixFamily'][not({})]/*".format(unused)
+    omitted = "//MediumSystem/media/*[({0} and not(materialMixFamily/*)) or (not{0} and not(materialMix/*))]" \
+              .format(hasFamily)
+    dust = "(boolean({}[contains(local-name(),'DustMix')]) or boolean({}))".format(mix, omitted)
     electrons = "boolean({}[local-name()='ElectronMix'])".format(mix)
     gas = "boolean({}[contains(local-name(),'GasMix') or local-name()='SpinFlipAbsorptionMix'])".format(mix)
 

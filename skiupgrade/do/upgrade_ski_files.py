@@ -18,6 +18,9 @@
 #   filename including a time stamp, it is then replaced by a version upgraded to the latest version of SKIRT 9,
 #   and a warning message is logged.
 #
+# The script does not convert import files. If the import file for a medium or geometry must be converted, the script
+# logs a warning with the pts.simulation.do.convert_import_file command that performs the conversion.
+#
 # The script takes a single positional string argument specifying the path to the directory containing the ski files to
 # be upgraded, or "." (a single period) for the current directory.
 #

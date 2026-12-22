@@ -9,7 +9,7 @@
 #
 # This module offers functions for reading information from SKIRT text output files (including column text files,
 # log file, convergence reports, and spatial grid plot files), for writing SKIRT text input files (column text
-# files), and for converting SKIRT 9 import files for dust media to SKIRT 10.
+# files), and for converting SKIRT 9 import files to SKIRT 10.
 #
 # The functions that read an output file also accept the corresponding bundle in an HDF5 file, specified as a
 # pts.utils.BundlePath instance or as a string with a bundle path (see the pts.utils.isBundlePath() function).
@@ -19,6 +19,7 @@
 # -----------------------------------------------------------------
 
 import logging
+import re
 import numpy as np
 import pts.utils as ut
 from .units import unit as smunit
@@ -313,36 +314,89 @@ def saveColumns(path, quantities, units, descriptions, *, title=None, fmt="%1.9e
         np.savetxt(outfile, np.stack(quantities).T, fmt=fmt)
 
 # -----------------------------------------------------------------
-## This function converts an import file for a dust medium or an imported geometry from SKIRT 9 to SKIRT 10. In
-# SKIRT 9, such a medium or geometry could import a metallicity and a temperature. The imported mass or density was
-# then multiplied by the metallicity, and set to zero for the entities with a temperature above a given maximum
-# temperature. SKIRT 10 no longer offers these options, so that the import file must provide the effective mass or
-# density, without metallicity and temperature columns.
+# the default unit for each kind of column in an import file, and the columns of each kind; the names and units are
+# those expected by SKIRT for the columns that precede any other parameters requested by a material mix
+_importColumnUnits = {
+    "pc": [ "position x", "position y", "position z", "position R", "position r", "size h",
+            "box xmin", "box ymin", "box zmin", "box xmax", "box ymax", "box zmax",
+            "box Rmin", "box Rmax", "box rmin", "box rmax" ],
+    "deg": [ "position phi", "position theta", "box phimin", "box phimax", "box thetamin", "box thetamax" ],
+    "Msun": [ "mass" ], "Msun/pc3": [ "mass density" ], "1/cm3": [ "number density" ], "1": [ "number", "metallicity" ],
+    "K": [ "temperature" ],
+    "km/s": [ "velocity " + component for component in ("x", "y", "z", "R", "r", "phi", "theta") ],
+    "uG": [ "magnetic field " + component for component in ("x", "y", "z", "R", "r", "phi", "theta") ] }
+_importColumns = { name: unit for unit, names in _importColumnUnits.items() for name in names }
+
+# the short names for some of these columns, which SKIRT recognizes as well
+_importColumnAliases = { "x": "position x", "y": "position y", "z": "position z", "h": "size h",
+                         "vx": "velocity x", "vy": "velocity y", "vz": "velocity z",
+                         "Bx": "magnetic field x", "By": "magnetic field y", "Bz": "magnetic field z",
+                         "Z": "metallicity", "T": "temperature" }
+
+# the columns that hold the amount of material
+_importMassColumns = ("mass", "mass density", "number", "number density")
+
+## This function converts an import file for a medium or geometry from SKIRT 9 to SKIRT 10, or more generally,
+# rearranges the columns of an import file. Specifically, it supports the following changes in SKIRT 10:
+#  - The metallicity and temperature columns for a gas or electron medium follow the velocity and magnetic field
+#    columns, and they are required if the material mix uses these quantities. In SKIRT 9, they precede the velocity
+#    and magnetic field columns, and the material mix has a default value for a missing column.
+#  - A dust medium or an imported geometry no longer imports a metallicity and a temperature. In SKIRT 9, the imported
+#    mass or density is multiplied by the metallicity, and set to zero for the entities with a temperature above a
+#    given maximum temperature. In SKIRT 10, the import file must provide the resulting mass or density. A file without
+#    metallicity and temperature columns, or for which these columns were not imported, needs no conversion.
 #
 # The function expects the following arguments:
-#  - \em inpath: the file path of the SKIRT 9 import file, interpreted as described for the pts.utils.absPath()
+#  - \em inpath: the file path of the existing import file, interpreted as described for the pts.utils.absPath()
 #    function; a column text file in an HDF5 file is not supported.
 #  - \em outpath: the file path of the converted import file; the file must not yet exist.
-#  - \em massColumns: a sequence with the one-based indices of the columns holding the mass or density, usually
-#    a single column.
-#  - \em metallicityColumn: the one-based index of the metallicity column, or zero if there is none.
-#  - \em temperatureColumn: the one-based index of the temperature column, or zero if there is none.
+#  - \em inColumns: a sequence of strings with the names of the first columns in the existing file, in order.
+#  - \em outColumns: a sequence of strings specifying the first columns in the converted file, in order.
 #  - \em maxTemperature: the maximum temperature in K, or zero if there is no temperature cutoff.
 #
-# The function multiplies the values in the mass and density columns by the metallicity, and sets them to zero for
-# the entities with a temperature above the maximum temperature, if there is one. It then removes the metallicity
-# and temperature columns, and adjusts the column information lines in the header accordingly. SKIRT ignores
-# smoothed particles with zero mass, so that the result is the same as removing these particles. A value that is
-# not changed retains its original text, and a changed value is written with the shortest representation that
-# reproduces the double-precision result. All other lines are copied unchanged, including comment lines and the
-# lines of an adaptive mesh file that start with an exclamation mark. A comment line describing the conversion is
-# added after the column information lines, or at the end of the header if there are none.
+# A column is named as in SKIRT, for example "position x", "size h", "box xmin", "mass density", "velocity x", or
+# "temperature". The names x, y, z, h, vx, vy, vz, Bx, By, Bz, Z, and T can be used as a shorthand. The names are case
+# sensitive, because they distinguish the cylindrical radius R from the spherical radius r. A column in the converted
+# file is specified in one of the following ways:
+#  - name: copy the column with this name from the existing file.
+#  - name*name: multiply the values in the first column by those in the second, dimensionless column. For example,
+#    "mass*Z" is the mass multiplied by the metallicity.
+#  - name=value: add a column with a constant value, expressed in the default unit listed for the column in the SKIRT
+#    documentation. For example, "T=1e4" is a constant temperature of 10000 K.
 #
-# Like SKIRT 9, the function compares the temperature with the maximum temperature in K. If the column information
-# lines specify a unit for the temperature column, this unit must therefore be K.
+# A column in \em inColumns that does not occur in \em outColumns is removed. Any columns in the existing file beyond
+# those listed in \em inColumns, such as other parameters for the material mix, are copied behind the other columns.
 #
-def convertDustImportFile(inpath, outpath, massColumns, metallicityColumn=0, temperatureColumn=0, maxTemperature=0.):
-    import re
+# If there is a maximum temperature, the values in all mass, density, and number columns are set to zero for the
+# entities with a higher temperature. SKIRT ignores smoothed particles with zero mass, so that the result is the same as
+# removing these particles. The function compares the temperature with the maximum temperature in K, as SKIRT 9 does.
+#
+# The function replaces the column information lines in the header by lines with the names used by SKIRT, so that SKIRT
+# 10 can match the columns by name. The units are those in the existing file, or the default units if the file has no
+# column information. In the latter case, the names and units of any additional columns are unknown. The function then
+# omits the column information altogether, and logs a warning, because SKIRT requires information for all columns or
+# for none.
+#
+# A value that is not changed retains its original text, and a changed value is written with the shortest representation
+# that reproduces the double-precision result. All other lines are copied unchanged, including comment lines and the
+# lines of an adaptive mesh file that start with an exclamation mark. A comment line describing the conversion is added
+# to the header. The function handles the file line by line, so that the size of the file is not limited by memory.
+#
+def convertImportFile(inpath, outpath, inColumns, outColumns, *, maxTemperature=0.):
+    # function to get the full name of a column
+    def fullName(name):
+        name = " ".join(name.split())
+        name = _importColumnAliases.get(name, name)
+        if name not in _importColumns:
+            raise ut.UserError("Unknown import column '{}'; use one of these names (case sensitive): {}".format(name,
+                               ", ".join(list(_importColumnAliases) + list(_importColumns))))
+        return name
+
+    # function to get the zero-based index in the existing file for a column with a given name
+    def inIndex(name):
+        name = fullName(name)
+        if name not in inNames: raise ut.UserError("The existing import file has no column '{}'".format(name))
+        return inNames.index(name)
 
     # verify the arguments
     inpath = ut.absPath(inpath)
@@ -351,105 +405,158 @@ def convertDustImportFile(inpath, outpath, massColumns, metallicityColumn=0, tem
         raise ut.UserError("Import file does not exist: {}".format(inpath))
     if outpath.exists():
         raise ut.UserError("Converted file already exists: {}".format(outpath))
-    massColumns = sorted(set(massColumns))
-    if len(massColumns) == 0 or min(massColumns) < 1:
-        raise ut.UserError("Mass or density column indices must be positive")
-    if metallicityColumn < 0 or temperatureColumn < 0:
-        raise ut.UserError("Metallicity and temperature column indices must be positive or zero")
-    if metallicityColumn == 0 and temperatureColumn == 0:
-        raise ut.UserError("There is nothing to convert without metallicity or temperature column")
-    if maxTemperature < 0 or (maxTemperature > 0 and temperatureColumn == 0):
-        raise ut.UserError("A maximum temperature requires a temperature column")
-    removedColumns = [ column for column in (metallicityColumn, temperatureColumn) if column > 0 ]
-    if len(set(removedColumns)) != len(removedColumns) or set(removedColumns) & set(massColumns):
-        raise ut.UserError("Mass or density, metallicity, and temperature columns must differ")
-    numColumns = max(massColumns + removedColumns)
+    inNames = [ fullName(name) for name in inColumns ]
+    if len(inNames) == 0 or len(outColumns) == 0:
+        raise ut.UserError("The lists of columns cannot be empty")
 
-    # read the input file, retaining line endings
-    with open(inpath, newline="") as infile:
-        lines = infile.readlines()
+    # for each output column, get the name, the index of the input column (or None), the index of the multiplier column
+    # (or None), and the text of the constant value (or None)
+    outNames = []
+    recipes = []
+    for spec in outColumns:
+        if "=" in spec:
+            name, value = spec.split("=", 1)
+            try:
+                float(value)
+            except ValueError:
+                raise ut.UserError("Constant value for column is not a number: {}".format(spec))
+            outNames.append(fullName(name))
+            recipes.append((None, None, value.strip()))
+        elif "*" in spec:
+            name, multiplier = spec.split("*", 1)
+            if _importColumns[fullName(multiplier)] != "1":
+                raise ut.UserError("Multiplier column is not dimensionless: {}".format(spec))
+            outNames.append(fullName(name))
+            recipes.append((inIndex(name), inIndex(multiplier), None))
+        else:
+            outNames.append(fullName(spec))
+            recipes.append((inIndex(spec), None, None))
+    for names in (inNames, outNames):
+        if len(set(names)) != len(names): raise ut.UserError("Duplicate column in list: {}".format(", ".join(names)))
 
-    # process the header: remove the information lines for the removed columns and renumber the others
-    syntax = re.compile(r"#\s*column\s*(\d*)\s*:\s*([^()]*)\(\s*([a-zA-Z0-9/]*)\s*\)\s*", re.IGNORECASE)
-    outlines = []
-    insertIndex = 0  # index in outlines after the last column information line
-    index = 0
-    column = 0  # one-based index of the column described by the current information line
-    for index, line in enumerate(lines):
-        if line.strip() and not line.lstrip().startswith("#"): break
-        match = syntax.fullmatch(line.rstrip("\r\n"))
-        if match:
-            column += 1
-            insertIndex = len(outlines)
-            if column == temperatureColumn and match.group(3) not in ("", "K"):
-                raise ut.UserError("Temperature column has unit '{}' rather than K".format(match.group(3)))
-            if column in removedColumns:
-                continue
-            if match.group(1):
-                newColumn = column - sum(1 for removed in removedColumns if removed < column)
-                line = line[:match.start(1)] + str(newColumn) + line[match.end(1):]
-            insertIndex = len(outlines) + 1
-        outlines.append(line)
-    else:
-        index = len(lines)
-    if column == 0: insertIndex = len(outlines)
+    # prepare for the temperature cutoff
+    if maxTemperature < 0:
+        raise ut.UserError("The maximum temperature must be positive or zero")
+    cutoff = maxTemperature > 0
+    massIndices = [ index for index, name in enumerate(outNames) if name in _importMassColumns ]
+    if cutoff:
+        temperatureIndex = inIndex("temperature")
+        if not massIndices: raise ut.UserError("A maximum temperature requires a mass or density column")
 
-    # add a comment line describing the conversion
-    description = "# Converted from SKIRT 9 by PTS:"
-    if metallicityColumn:
-        description += " values in column(s) {} multiplied by the metallicity in column {};".format(
-                        ", ".join(str(column) for column in massColumns), metallicityColumn)
-    if maxTemperature > 0:
-        description += " values in column(s) {} set to zero for a temperature in column {} above {:g} K;".format(
-                        ", ".join(str(column) for column in massColumns), temperatureColumn, maxTemperature)
-    description += " column(s) {} removed".format(", ".join(str(column) for column in sorted(removedColumns)))
-    ending = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
-    outlines.insert(insertIndex, description + ending)
+    # determine whether the data lines can be copied unchanged
+    numColumns = len(inNames)
+    unchanged = not cutoff and recipes == [ (index, None, None) for index in range(numColumns) ]
 
-    # process the data lines
-    numHot = 0
-    for lineIndex in range(index, len(lines)):
-        line = lines[lineIndex]
-        if not line.strip() or line.lstrip().startswith("#") or line.lstrip().startswith("!"):
-            outlines.append(line)
-            continue
-
-        # split the line in (separator, value) pairs, retaining the trailing whitespace including the line ending
-        body = line.rstrip()
-        trailing = line[len(body):]
-        parts = re.split(r"(\s+)", body)
-        if parts[0] == "": parts = parts[1:]
-        else: parts = [""] + parts
-        pairs = [ [parts[i], parts[i+1]] for i in range(0, len(parts), 2) ]
-        if len(pairs) < numColumns:
-            raise ut.UserError("Line {} has {} columns rather than at least {}".format(lineIndex+1, len(pairs),
+    # function to convert a data line; returns the converted line and a flag indicating a temperature above the maximum
+    def convertedLine(line, lineNumber):
+        values = line.split()
+        if len(values) < numColumns:
+            raise ut.UserError("Line {} has {} columns rather than at least {}".format(lineNumber, len(values),
                                                                                         numColumns))
-
-        # adjust the mass or density values
+        if unchanged: return line, False
         try:
-            metallicity = float(pairs[metallicityColumn-1][1]) if metallicityColumn else 1.
-            temperature = float(pairs[temperatureColumn-1][1]) if temperatureColumn else 0.
-            hot = maxTemperature > 0 and temperature > maxTemperature
-            numHot += hot
-            for column in massColumns:
-                if hot:
-                    pairs[column-1][1] = "0"
-                elif metallicityColumn:
-                    pairs[column-1][1] = repr(float(pairs[column-1][1]) * metallicity)
+            result = [ constant if index is None else values[index] if multiplier is None
+                       else repr(float(values[index]) * float(values[multiplier]))
+                       for index, multiplier, constant in recipes ]
+            hot = cutoff and float(values[temperatureIndex]) > maxTemperature
         except ValueError:
-            raise ut.UserError("Line {} has a value that is not a number".format(lineIndex+1))
+            raise ut.UserError("Line {} has a value that is not a number".format(lineNumber))
+        if hot:
+            for index in massIndices: result[index] = "0"
+        return " ".join(result + values[numColumns:]) + line[len(line.rstrip()):], hot
 
-        # remove the metallicity and temperature values, keeping the leading whitespace of the line
-        leading = pairs[0][0]
-        pairs = [ pair for column, pair in enumerate(pairs, start=1) if column not in removedColumns ]
-        pairs[0][0] = leading
-        outlines.append("".join(separator + value for separator, value in pairs) + trailing)
+    # convert the file; the text encoding of any comments does not matter
+    numHot = 0
+    encoding = dict(encoding="utf8", errors="surrogateescape", newline="")
+    with open(inpath, **encoding) as infile:
+        try:
+            with open(outpath, "x", **encoding) as outfile:
+                # read all lines up to and including the first data line
+                lines = []
+                for line in infile:
+                    lines.append(line)
+                    if line.strip() and not line.lstrip().startswith(("#", "!")): break
+                else:
+                    raise ut.UserError("Import file has no data: {}".format(inpath))
+                lineNumber = len(lines)
+                firstLine = lines.pop()
 
-    # write the output file
-    with open(outpath, "w", newline="") as outfile:
-        outfile.writelines(outlines)
+                # write these lines, replacing the column information in the header
+                description = "# Converted from SKIRT 9 by PTS: columns ({}) to ({}){}".format(
+                                ", ".join(inColumns), ", ".join(outColumns),
+                                ", with zero mass or density above {:g} K".format(maxTemperature) if cutoff else "")
+                outfile.writelines(_convertedImportHeader(lines, firstLine, inNames, outNames, recipes, description))
+
+                # write the data lines
+                line, hot = convertedLine(firstLine, lineNumber)
+                outfile.write(line)
+                numHot += hot
+                for line in infile:
+                    lineNumber += 1
+                    if line.strip() and not line.lstrip().startswith(("#", "!")):
+                        line, hot = convertedLine(line, lineNumber)
+                        numHot += hot
+                    outfile.write(line)
+        except FileExistsError:
+            raise ut.UserError("Converted file already exists: {}".format(outpath))
+        except:
+            outpath.unlink(missing_ok=True)
+            raise
     logging.info("Converted {} into {}".format(inpath, outpath))
-    if maxTemperature > 0:
+    if cutoff:
         logging.info("Set the mass or density to zero for {} entities above {:g} K".format(numHot, maxTemperature))
+
+## This helper function for convertImportFile() converts the lines preceding the first data line of an import file.
+# It returns a list with the converted lines, including the specified description of the conversion.
+def _convertedImportHeader(lines, firstDataLine, inNames, outNames, recipes, description):
+    ending = "\r\n" if firstDataLine.endswith("\r\n") else "\n"
+
+    # separate the column information lines, in the syntax recognized by SKIRT, from the other lines; the header ends at
+    # the first line that starts with an exclamation mark, if any
+    endIndex = next((index for index, line in enumerate(lines) if line.lstrip().startswith("!")), len(lines))
+    lines, remainder = lines[:endIndex], lines[endIndex:]
+    syntax = re.compile(r"#\s*column\s*\d*\s*:\s*([^()]*)\(\s*([a-zA-Z0-9/]*)\s*\)\s*", re.IGNORECASE)
+    header = []
+    others = []
+    insertIndex = None
+    for line in lines:
+        match = syntax.fullmatch(line.strip())
+        if match:
+            if insertIndex is None: insertIndex = len(others)
+            header.append((" ".join(match.group(1).split()), match.group(2)))
+        else:
+            others.append(line)
+
+    # without column information, use the default units, and add the new information at the end of the header
+    if not header:
+        insertIndex = len(others)
+        values = firstDataLine.split("#")[0].split()
+        if len(values) > len(inNames):
+            logging.warning("Import file has no column information and {} additional columns with an unknown name and "
+                            "unit; converted file has no column information".format(len(values) - len(inNames)))
+            return others + [description + ending] + remainder
+        header = [ (name, _importColumns[name]) for name in inNames ]
+    if len(header) < len(inNames):
+        raise ut.UserError("Import file has information for {} columns rather than at least {}".format(len(header),
+                                                                                                       len(inNames)))
+    units = [ unit for _, unit in header[:len(inNames)] ]
+
+    # the values of these columns are interpreted by this function
+    for name, unit in zip(inNames, units):
+        if (name == "temperature" and unit not in ("", "K")) or (name == "metallicity" and unit not in ("", "1")):
+            raise ut.UserError("Column '{}' has unit '{}' rather than '{}'".format(name, unit, _importColumns[name]))
+
+    # construct the new information, avoiding an additional column with a name that refers to one of the other columns
+    def normalized(name):
+        name = _importColumnAliases.get(name, name)
+        return " ".join(name.replace("_", " ").replace("-", " ").lower().split())
+    outHeader = [ (name, _importColumns[name] if recipe[0] is None else units[recipe[0]])
+                  for name, recipe in zip(outNames, recipes) ]
+    reserved = { normalized(name) for name in outNames }
+    outHeader += [ ("additional " + name if normalized(name) in reserved else name, unit)
+                   for name, unit in header[len(inNames):] ]
+    info = [ "# column {}: {} ({}){}".format(index, name, unit, ending)
+             for index, (name, unit) in enumerate(outHeader, start=1) ]
+    return others[:insertIndex] + info + [description + ending] + others[insertIndex:] + remainder
 
 # -----------------------------------------------------------------

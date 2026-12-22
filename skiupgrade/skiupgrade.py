@@ -56,7 +56,7 @@ def upgradeSkiFile(inpath, *, backup=True, replace=True):
     _reportManualChanges(ski, inpath)
 
     # perform the upgrade in the XML tree in memory, keeping track of whether the contents has actually changed
-    changed = False
+    changed = _upgradeImportFiles(ski, inpath)
     for condition,templates in _getUpgradeDefinitions():
         changed |= ski.transformIf(condition, templates)
     changed |= _upgradeCustomStateIndices(ski, inpath)
@@ -304,15 +304,37 @@ _importedMediumTypes = [ "ParticleMedium", "CellMedium", "VoronoiMeshMedium", "A
                          "SphericalCellMedium", "CylindricalCellMedium" ]
 _importedGeometryTypes = [ name.replace("Medium", "Geometry") for name in _importedMediumTypes ]
 
-# the material mixes that import the metallicity and/or the temperature since SKIRT 10, with a function that returns
-# whether the mix described by the specified element imports the metallicity and the temperature, in that order
-_mixesImportingTemperature = { "ElectronMix": lambda e: (False, _isTrue(e.get("includeThermalDispersion"))),
-                               "LyaNeutralHydrogenGasMix": lambda e: (False, True),
-                               "SpinFlipAbsorptionMix": lambda e: (False, True),
-                               "SpinFlipHydrogenGasMix": lambda e: (True, True),
-                               "NonLTELineGasMix": lambda e: (False, True),
-                               "DiffuseIonizedGasMix": lambda e: (True, True),
-                               "XRayIonicGasMixFamily": lambda e: (False, True) }
+# the material mixes that import the metallicity and/or the temperature since SKIRT 10, with the values used by default
+# for each of these quantities in SKIRT 9, in that order, or None for a quantity that is not imported; the ElectronMix
+# imports a temperature only if thermal dispersion is enabled, and the XRayIonicGasMixFamily has no default temperature
+_mixesImportingTemperature = { "ElectronMix": (None, "1e4"),
+                               "LyaNeutralHydrogenGasMix": (None, "1e4"),
+                               "SpinFlipAbsorptionMix": (None, "1e4"),
+                               "SpinFlipHydrogenGasMix": ("0.02", "1e4"),
+                               "NonLTELineGasMix": (None, "1000"),
+                               "DiffuseIonizedGasMix": ("0.02", "10000"),
+                               "XRayIonicGasMixFamily": (None, "") }
+
+# the other material mixes that do not represent dust
+_otherNonDustMixes = [ "TrivialGasMix", "XRayAtomicGasMix", "XRayIonicGasMix" ]
+
+# the material mixes, other than families, that import parameters in addition to a metallicity and a temperature
+_mixesImportingParameters = [ "SpinFlipHydrogenGasMix", "NonLTELineGasMix", "DiffuseIonizedGasMix",
+                              "FragmentDustMixDecorator" ]
+
+# the columns that precede the mass or density in an import file for each type of imported medium or geometry, and the
+# mass and density columns for each value of the massType property, named as expected by the convert_import_file command
+_importPositionColumns = {
+    "Particle": [ "x", "y", "z", "h" ],
+    "Cell": [ "box xmin", "box ymin", "box zmin", "box xmax", "box ymax", "box zmax" ],
+    "VoronoiMesh": [ "x", "y", "z" ],
+    "AdaptiveMesh": [ ],
+    "SphericalCell": [ "box rmin", "box thetamin", "box phimin", "box rmax", "box thetamax", "box phimax" ],
+    "CylindricalCell": [ "box Rmin", "box phimin", "box zmin", "box Rmax", "box phimax", "box zmax" ] }
+_importMassColumns = { "MassDensity": [ "mass density" ], "Mass": [ "mass" ],
+                       "MassDensityAndMass": [ "mass density", "mass" ],
+                       "NumberDensity": [ "number density" ], "Number": [ "number" ],
+                       "NumberDensityAndNumber": [ "number density", "number" ] }
 
 # return true if the specified attribute value represents true
 def _isTrue(value):
@@ -339,51 +361,154 @@ def _replaceMaterialMixFamily(typeName):
             </xsl:template>
             '''.format(typeName, enabled))
 
-## Log a warning for each change to the imported media and geometries and to the dynamic medium state recipes of the
-# specified ski file that the upgrade cannot perform automatically: for each import file whose columns change, and for
-# each recipe that allows a nonzero number of cells to not converge. The function inspects only the imported media and
-# geometries that still have the options removed by the upgrade.
-def _reportManualChanges(ski, inpath):
+## Handle the import files whose columns change, for the imported media and geometries in the specified ski file. The
+# function returns True if it changed the ski file, and False otherwise. It cannot convert the import files, because
+# the ski file does not specify their directory. Instead, it logs a warning for each affected medium or geometry,
+# followed by the commands that convert the import files. It inspects only the imported media and geometries that still
+# have the options removed by the upgrade, and must therefore be called before the other upgrades.
+#
+# In SKIRT 9, the mass or density of a dust medium or an imported geometry is multiplied by an imported metallicity,
+# and set to zero above a maximum temperature. An import file for which this happens must always be converted. SKIRT
+# would read the original file without complaint, and use the wrong mass. To avoid this, the function changes the name
+# of the import file in the ski file to the name of the converted file, so that SKIRT reports a missing file until it
+# has been converted. The new name depends on the conversion, because other ski files may need another conversion of
+# the same file.
+#
+# If the mass or density does not change, the file must be converted only if its columns are not in the order expected
+# by SKIRT 10, or if a column required by the material mix is missing. SKIRT finds the columns by name if the file
+# header names each expected column, so that many of these files can be used unchanged. In this case, the function does
+# not change the name of the import file. It does not log a warning if the expected columns are the same as before,
+# except for any superfluous columns at the end. This includes the media and geometries that import neither a
+# metallicity nor a temperature, if the material mix does not require them.
+def _upgradeImportFiles(ski, inpath):
     location = "{}/{}".format(inpath.parent.name, inpath.name)
-    columnNames = dict(Z="metallicity", T="temperature", v="velocity", B="magnetic field")
-    def listColumns(columns):
-        return ", ".join(columnNames[column] for column in columns) if columns else "none"
+    oligochromatic = len(ski.getElements("//MonteCarloSimulation[starts-with(@simulationMode,'Oligo')]")) > 0
+    changed = False
+    commands = {}  # the command for each converted file, using the filename as key
 
-    # imported media and geometries
     for elem in ski.getElements(" | ".join("//" + name for name in _importedMediumTypes + _importedGeometryTypes)):
         if elem.get("importMetallicity") is None and elem.get("importTemperature") is None: continue
-        mixes = elem.xpath("materialMix/*|materialMixFamily/*")
-        mix = mixes[0].tag if mixes else ""
-        requestsZ, requestsT = _mixesImportingTemperature[mix](mixes[0]) if mix in _mixesImportingTemperature \
-                               else (False, False)
+        filename = elem.get("filename", "")
+        useColumns = elem.get("useColumns", "").strip()
 
-        # compare the columns following the mass or density column(s), except for the remaining mix parameters
+        # get the material mix or family for a medium, looking inside a decorator that forwards the requested columns
+        hasFamily = _isTrue(elem.get("importVariableMixParams"))
+        mixes = elem.xpath("materialMixFamily/*" if hasFamily else "materialMix/*")
+        while mixes and mixes[0].tag == "AbsorptionOnlyMaterialMixDecorator":
+            mixes = mixes[0].xpath("materialMix/*")
+        mix = mixes[0].tag if mixes else ""
+
+        # get the default metallicity and temperature for the quantities imported since SKIRT 10
+        defaults = {}
+        hasDispersion = mix != "ElectronMix" or \
+                        (_isTrue(mixes[0].get("includeThermalDispersion")) and not oligochromatic)
+        if mix in _mixesImportingTemperature and hasDispersion:
+            for column, option, value in zip("ZT", ("defaultMetallicity", "defaultTemperature"),
+                                             _mixesImportingTemperature[mix]):
+                if value is not None: defaults[column] = (mixes[0].get(option, "").split() or [value])[0]
+
+        # get the columns up to and including the magnetic field, in the order expected by SKIRT 9 and by SKIRT 10
+        kind = elem.tag.replace("Medium", "").replace("Geometry", "")
         importsZ = _isTrue(elem.get("importMetallicity"))
         importsT = _isTrue(elem.get("importTemperature"))
-        vB = [ column for column, option in (("v", "importVelocity"), ("B", "importMagneticField"))
-                      if _isTrue(elem.get(option)) ]
-        oldColumns = (["Z"] if importsZ else []) + (["T"] if importsT else []) + vB
-        newColumns = vB + (["Z"] if requestsZ else []) + (["T"] if requestsT else [])
-        if oldColumns == newColumns: continue
+        importsV = _isTrue(elem.get("importVelocity")) and not oligochromatic
+        importsB = _isTrue(elem.get("importMagneticField"))
+        components = { "SphericalCell": ("r", "theta", "phi"), "CylindricalCell": ("R", "phi", "z") }.get(kind)
+        ZT = (["Z"] if importsZ else []) + (["T"] if importsT else [])
+        vB = []
+        if importsV: vB += [ "velocity " + c for c in components ] if components else [ "vx", "vy", "vz" ]
+        if importsB: vB += [ "magnetic field " + c for c in components ] if components else [ "Bx", "By", "Bz" ]
+        position = _importPositionColumns[kind]
+        mass = _importMassColumns[elem.get("massType", "Mass" if kind == "Particle" else "MassDensity")]
+        oldColumns = position + mass + ZT + vB
+        newColumns = position + mass + vB + list(defaults)
 
-        # report the change
-        message = "The columns after the mass or density in the import file '{}' of the {} in {} change from " \
-                  "({}) to ({}), followed by any other material mix parameters; ".format(elem.get("filename", ""),
-                  elem.tag, location, listColumns(oldColumns), listColumns(newColumns))
-        maxT = elem.get("maxTemperature", "0").split()
-        effects = (["multiplied by the imported metallicity"] if importsZ else []) + \
-                  (["limited by the maximum temperature of {}".format(" ".join(maxT))]
-                   if importsT and float(maxT[0]) > 0 else [])
-        if effects and not (requestsZ or requestsT):
-            message += "for dust, the mass is no longer {}; ".format(" or ".join(effects))
-            message += "adjust the import file with the convert_dust_import_file command"
+        # determine whether the mass or density changes
+        isDust = mix not in _mixesImportingTemperature and mix not in _otherNonDustMixes
+        maxTemperature = float((elem.get("maxTemperature", "").split() or ["0"])[0]) if importsT else 0.
+        maxTemperatureText = "{:.10g}".format(maxTemperature)
+        if isDust and (importsZ or maxTemperature > 0):
+            effects = (["multiplied by the imported metallicity"] if importsZ else []) + \
+                      (["set to zero above {} K".format(maxTemperatureText)] if maxTemperature > 0 else [])
+            suffix = ("_metals" if importsZ else "") + \
+                     ("_below_{}K".format(maxTemperatureText) if maxTemperature > 0 else "")
+            convertedName = _addToFilename(filename, suffix)
+            message = "The mass or density in the import file '{}' of the {} in {} is no longer {}; convert the " \
+                      "import file with the command listed below; the ski file now refers to the converted file '{}'" \
+                      .format(filename, elem.tag, location, " or ".join(effects), convertedName)
+            newColumns = position + [ name + "*Z" if importsZ else name for name in mass ] + vB
+            if useColumns:
+                oldColumns = [ "<names of the columns in the order of the file>" ]
+                if useColumns not in ("*", "*0"): message += "; after the conversion, clear the useColumns option"
+            elem.set("filename", convertedName)
+            changed = True
+
+        # otherwise, skip the import file if its columns do not change, except for superfluous columns at the end,
+        # which are ignored, or if SKIRT 9 already locates all expected columns by name
         else:
-            # SKIRT matches the columns by name if the file header names each expected column, which requires that the
-            # file has all of these columns and that the useColumns option does not list the columns explicitly
-            if set(newColumns) <= set(oldColumns) and elem.get("useColumns", "").strip() in ("", "*", "*0"):
-                message += "unless the file header names each expected column, "
-            message += "adjust the import file or the useColumns option"
+            hasParameters = hasFamily or mix in _mixesImportingParameters
+            missing = [ column for column in defaults if column not in oldColumns ]
+            if newColumns == (oldColumns if hasParameters else oldColumns[:len(newColumns)]): continue
+            if useColumns in ("*", "*0") and not missing: continue
+
+            # report the change
+            names = dict(Z="metallicity", T="temperature")
+            vBnames = (["velocity"] if importsV else []) + (["magnetic field"] if importsB else [])
+            message = "The columns after the mass or density in the import file '{}' of the {} in {} change from " \
+                      "({}) to ({}), followed by any other material mix parameters; " \
+                      .format(filename, elem.tag, location,
+                              ", ".join([ names[column] for column in ZT ] + vBnames) or "none",
+                              ", ".join(vBnames + [ names[column] for column in defaults ]) or "none")
+            if useColumns:
+                logging.warning(message + "adjust the import file or the useColumns option")
+                continue
+            if missing:
+                hasDefaults = all(defaults[column] for column in missing)
+                message += "convert the import file with the command listed below, which adds a column with {} {}, " \
+                           "and adjust the filename in the ski file" \
+                           .format("the default" if hasDefaults else "a constant",
+                                   " and ".join(names[column] for column in missing))
+            else:
+                message += "unless the file header names each expected column, convert the import file with the " \
+                           "command listed below, and adjust the filename in the ski file"
+            suffix = "_dust" if isDust else "_electrons" if mix == "ElectronMix" else "_gas"
+            convertedName = _addToFilename(filename, suffix)
+            newColumns = [ "{}={}".format(column, defaults[column] or "<temperature in K>") if column in missing
+                           else column for column in newColumns ]
+            maxTemperature = 0.
+
+        # log the message
         logging.warning(message)
+
+        # construct the command, using another name for the converted file if this name is used by another conversion;
+        # this does not happen for a changed mass or density, because the name describes the conversion
+        command = 'pts convert_import_file "{}" "{}" "{}" "{}"' + \
+                  (" --maxTemperature {}".format(maxTemperatureText) if maxTemperature > 0 else "")
+        def commandFor(name):
+            return command.format(filename, name, ",".join(oldColumns), ",".join(newColumns))
+        if elem.get("filename", "") == filename:
+            number = 1
+            while commands.get(convertedName, commandFor(convertedName)) != commandFor(convertedName):
+                number += 1
+                convertedName = _addToFilename(filename, suffix + str(number))
+        commands.setdefault(convertedName, commandFor(convertedName))
+
+    # list the commands
+    if commands:
+        logging.warning("Commands to convert the import files for {}, to be run in the directory of these files:"
+                        .format(location))
+        for command in commands.values(): logging.warning("  " + command)
+    return changed
+
+# return the specified filename with a string added before the filename extension, if there is one
+def _addToFilename(filename, addition):
+    match = re.fullmatch(r"(.*[^/])(\.[^./]*)", filename)
+    return match[1] + addition + match[2] if match else filename + addition
+
+## Log a warning for each change to the dynamic medium state recipes of the specified ski file that the upgrade cannot
+# perform automatically, i.e. for each recipe that allows a nonzero number of cells to not converge.
+def _reportManualChanges(ski, inpath):
+    location = "{}/{}".format(inpath.parent.name, inpath.name)
 
     # dynamic medium state recipes that allow a nonzero number of cells to not converge
     for elem in ski.getElements(" | ".join("//" + name for name in _dynamicStateRecipeTypes)):

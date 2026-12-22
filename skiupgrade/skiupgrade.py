@@ -378,6 +378,10 @@ def _reportManualChanges(ski, inpath):
             message += "for dust, the mass is no longer {}; ".format(" or ".join(effects))
             message += "adjust the import file with the convert_dust_import_file command"
         else:
+            # SKIRT matches the columns by name if the file header names each expected column, which requires that the
+            # file has all of these columns and that the useColumns option does not list the columns explicitly
+            if set(newColumns) <= set(oldColumns) and elem.get("useColumns", "").strip() in ("", "*", "*0"):
+                message += "unless the file header names each expected column, "
             message += "adjust the import file or the useColumns option"
         logging.warning(message)
 

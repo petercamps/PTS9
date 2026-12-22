@@ -13,6 +13,7 @@
 # -----------------------------------------------------------------
 
 import logging
+import re
 import pts.simulation as sm
 import pts.utils as ut
 
@@ -58,6 +59,7 @@ def upgradeSkiFile(inpath, *, backup=True, replace=True):
     changed = False
     for condition,templates in _getUpgradeDefinitions():
         changed |= ski.transformIf(condition, templates)
+    changed |= _upgradeCustomStateIndices(ski, inpath)
 
     # save the upgraded version if needed
     if changed:
@@ -278,9 +280,6 @@ def _getUpgradeDefinitions():
         *[ _changeCompoundPropertyBaseType(typeName, "materialMix", "MaterialMix", "MaterialMixProvider")
                                                      for typeName in _importedMediumTypes ],
 
-        # SKIRT 10 update (oct 2026): the custom state probe selects variables by name or index
-        _changeScalarPropertyName("CustomStateProbe", "indices", "variables"),
-
         # SKIRT 10 update (oct 2026): replace the dust emission convergence criterion relative to the previous
         # iteration by new criteria, which receive their default values
         _removeScalarProperty("DustEmissionOptions", "maxFractionOfPrevious"),
@@ -340,10 +339,9 @@ def _replaceMaterialMixFamily(typeName):
             </xsl:template>
             '''.format(typeName, enabled))
 
-## Log a warning for each change to the imported media and geometries, to the custom state probes, and to the
-# dynamic medium state recipes of the specified ski file that the upgrade cannot perform automatically: for each
-# import file whose columns change, for each custom state probe that selects variables by index, and for each recipe
-# that allows a nonzero number of cells to not converge. The function inspects only the imported media and
+## Log a warning for each change to the imported media and geometries and to the dynamic medium state recipes of the
+# specified ski file that the upgrade cannot perform automatically: for each import file whose columns change, and for
+# each recipe that allows a nonzero number of cells to not converge. The function inspects only the imported media and
 # geometries that still have the options removed by the upgrade.
 def _reportManualChanges(ski, inpath):
     location = "{}/{}".format(inpath.parent.name, inpath.name)
@@ -383,14 +381,6 @@ def _reportManualChanges(ski, inpath):
             message += "adjust the import file or the useColumns option"
         logging.warning(message)
 
-    # custom state probes
-    for elem in ski.getElements("//CustomStateProbe[@indices]"):
-        if elem.get("indices").strip():
-            logging.warning("The indices of the custom state variables shift for the material mixes that store a "
-                            "temperature or a metallicity; verify the indices '{}' of the CustomStateProbe '{}' in {}, "
-                            "or select the variables by name".format(elem.get("indices"), elem.get("probeName", ""),
-                                                                     location))
-
     # dynamic medium state recipes that allow a nonzero number of cells to not converge
     for elem in ski.getElements(" | ".join("//" + name for name in _dynamicStateRecipeTypes)):
         count = elem.get("maxNotConvergedCells")
@@ -402,6 +392,85 @@ def _reportManualChanges(ski, inpath):
         logging.warning("The {} in {} allows {} cells to not converge; replace its maxNotConvergedCells property by "
                         "maxFractionNotConvergedCells, the fraction of the number of cells in the spatial grid that "
                         "is allowed to not converge".format(elem.tag, location, count.strip()))
+
+# --------- handling the indices of custom state variables
+
+# the material mixes that have custom state variables in SKIRT 9, with the number of positions by which the indices of
+# these variables shift in SKIRT 10, i.e. one if the mix stores a temperature and two if it also stores a metallicity;
+# mixes that store a temperature but have no custom state variables in SKIRT 9 do not matter here
+_customStateIndexShifts = { "FragmentDustMixDecorator": 0,
+                            "NonLTELineGasMix": 1,
+                            "SpinFlipHydrogenGasMix": 2,
+                            "DiffuseIonizedGasMix": 2 }
+
+## Replace the indices property of each custom state probe in the specified ski file by the variables property, and
+# adjust the indices to the SKIRT 10 numbering of the custom state variables. The function returns True if it changed
+# the ski file, and False otherwise. It must be called after the other upgrades, because it relies on the current types
+# and properties of the probes and media.
+#
+# In SKIRT 9, the metallicity and the temperature stored by a material mix are standard state variables, which are not
+# numbered. In SKIRT 10, they are the first custom state variables of the mix, in that order, so that the indices of
+# all other custom state variables of the mix increase by one or two, while their relative order does not change.
+# Adding this shift to each index and to both ends of each index range thus selects the same variables as before.
+# Because only a ski file with the SKIRT 9 numbering has the indices property, the shift is never applied twice.
+#
+# A custom state probe uses the same indices for all media. If the media with custom state variables require a
+# different shift, there are no indices that select the same variables as before. In that case, the function logs a
+# warning and leaves the indices property in place, so that SKIRT rejects the ski file until it has been replaced by
+# hand. An empty string, which selects all custom state variables, remains empty; the metallicity and the temperature
+# are then included in the output.
+def _upgradeCustomStateIndices(ski, inpath):
+    probes = ski.getElements("//CustomStateProbe[@indices]")
+    if not probes: return False
+    location = "{}/{}".format(inpath.parent.name, inpath.name)
+
+    # get the shift for each material mix that occurs in the media, including the mixes inside a decorator
+    mixNames = { elem.tag for elem in ski.getElements("//MediumSystem/media/*/materialMix//*") }
+    shifts = { name: shift for name, shift in _customStateIndexShifts.items() if name in mixNames }
+    shift = max(shifts.values(), default=0)
+
+    # if the media require a different shift, report the probes that select variables by index
+    selecting = [ elem for elem in probes if elem.get("indices").strip() ]
+    ambiguous = len(set(shifts.values())) > 1
+    if ambiguous and selecting:
+        logging.warning("The indices of the custom state probes in {} cannot be adjusted automatically: since "
+                        "SKIRT 10, a material mix stores its metallicity and temperature as its first custom state "
+                        "variables, so that the indices of its other variables increase by {}; replace the indices "
+                        "property of these probes by the variables property, preferably selecting the variables by "
+                        "name: {}"
+                        .format(location, " and by ".join("{} for the {}".format(number, name)
+                                                          for name, number in shifts.items()),
+                                ", ".join("{} ('{}')".format(elem.get("probeName", ""), elem.get("indices"))
+                                          for elem in selecting)))
+
+    # if the indices change, explain why
+    elif shift and selecting:
+        first = "variable of the {} is the temperature" if shift == 1 \
+                else "variables of the {} are the metallicity and the temperature"
+        logging.info("The indices of the custom state variables in {} increase by {}: since SKIRT 10, the first custom "
+                     "state {}; the custom state probes select the same variables as before"
+                     .format(location, shift, first.format(" and the ".join(shifts))))
+
+    # function to add the shift to the index or to both ends of the index range in a segment of the indices string;
+    # any other segment is ignored by SKIRT and remains unchanged
+    def shifted(segment):
+        if not re.fullmatch(r"\s*\d+\s*(-\s*\d+\s*)?", segment): return segment
+        return re.sub(r"\d+", lambda match: str(int(match.group()) + shift), segment)
+
+    # replace the property for each probe, preserving the order of the attributes
+    changed = False
+    for elem in probes:
+        if ambiguous and elem in selecting: continue
+        indices = elem.get("indices")
+        variables = ",".join(shifted(segment) for segment in indices.split(","))
+        if variables != indices:
+            logging.info("  {}: indices '{}' --> variables '{}'".format(elem.get("probeName", ""), indices, variables))
+        attributes = [ ("variables", variables) if name == "indices" else (name, value)
+                       for name, value in elem.attrib.items() ]
+        elem.attrib.clear()
+        for name, value in attributes: elem.set(name, value)
+        changed = True
+    return changed
 
 # --------- handling probe to form-probe updates
 
